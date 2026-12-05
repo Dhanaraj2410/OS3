@@ -1,0 +1,14 @@
+Acme Corp IT Security Policy (2026)
+
+Passwords: Passwords must be at least 14 characters and rotated every 180 days. Multi-factor
+authentication is mandatory for all corporate accounts, including email and the VPN.
+
+Devices: Only company-managed laptops may access internal systems. Personal devices may use the
+guest Wi-Fi only. Lost or stolen devices must be reported to the security desk within 24 hours.
+
+Telecommuting and off-site access: Staff working outside the office must connect through the
+corporate VPN at all times and must not use public Wi-Fi without it. Confidential documents may not
+be printed at home or stored on removable media.
+
+Incident reporting: Report suspected phishing or data loss to security@acme.example immediately.
+Security will acknowledge within 1 hour during business days.
