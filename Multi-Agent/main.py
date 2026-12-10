@@ -28,7 +28,11 @@ def run_turn(rag: RAGGraph, q: str, user: str, thread: str, verbose: bool) -> No
 
 def main() -> int:
     p = argparse.ArgumentParser(description="LangGraph RAG with vector memory")
-    p.add_argument("command", choices=["ingest", "chat", "ask", "diagram"])
+    p.add_argument(
+        "command",
+        choices=["ingest", "chat", "ask", "workflow", "diagram"],
+        help="workflow runs the Planner, Research, Executor, and Reviewer agents",
+    )
     p.add_argument("question", nargs="?")
     p.add_argument("--user", default="default", help="user id (scopes long-term memory)")
     p.add_argument("--thread", default=None, help="thread id (scopes short-term history)")
@@ -40,6 +44,22 @@ def main() -> int:
         if args.command == "ingest":
             logging.getLogger().setLevel(logging.INFO)
             print(f"Indexed {build_index()} chunks.")
+            return 0
+        if args.command == "workflow":
+            if not args.question:
+                p.error("'workflow' needs a task")
+            from coordinator.multi_agent import MultiAgentCoordinator
+
+            coordinator = MultiAgentCoordinator()
+            result = coordinator.run(args.question, on_step=lambda line: print(f"  · {line}"))
+            if result.get("error"):
+                print(f"\nError: {result['answer']}", file=sys.stderr)
+                return 1
+            print(f"\nBot: {result['answer']}")
+            if result.get("warning"):
+                print(f"\nWarning: {result['warning']}")
+            for i, evidence in enumerate(result["evidence"], 1):
+                print(f"  [{i}] {evidence['source']} (score {evidence['score']:.3f})")
             return 0
         rag = RAGGraph()
         if args.command == "diagram":

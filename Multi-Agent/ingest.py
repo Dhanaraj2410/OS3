@@ -5,10 +5,16 @@ from pathlib import Path
 from langchain_community.document_loaders import PyPDFLoader, TextLoader
 from langchain_community.vectorstores import FAISS
 from langchain_core.documents import Document
-from langchain_openai import OpenAIEmbeddings
 from langchain_text_splitters import RecursiveCharacterTextSplitter
 
 from config import Settings, settings
+from core.embeddings import (
+    IndexCompatibilityError,
+    LocalEmbeddings,
+    archive_incompatible_index,
+    load_faiss_index,
+    save_faiss_index,
+)
 
 log = logging.getLogger(__name__)
 SUPPORTED = {".pdf", ".txt", ".md"}
@@ -56,11 +62,25 @@ def split_documents(docs: list[Document], cfg: Settings = settings) -> list[Docu
 
 def build_index(cfg: Settings = settings) -> int:
     """Run the full ingestion pipeline and persist the vector store. Returns chunk count."""
-    cfg.validate()
+    cfg.validate_embeddings()
     docs = load_documents(cfg.docs_dir)
     chunks = split_documents(docs, cfg)
-    embeddings = OpenAIEmbeddings(model=cfg.embedding_model, api_key=cfg.openai_api_key)
+    embeddings = LocalEmbeddings(cfg.embedding_model)
     store = FAISS.from_documents(chunks, embeddings)
-    store.save_local(cfg.index_dir)
+    save_faiss_index(store, cfg.index_dir, embeddings)
     log.info("Indexed %d chunks from %d source sections -> %s", len(chunks), len(docs), cfg.index_dir)
     return len(chunks)
+
+
+def load_document_index(cfg: Settings = settings):
+    """Load a compatible index, rebuilding an existing stale index from source documents."""
+    if not (Path(cfg.index_dir) / "index.faiss").is_file():
+        raise FileNotFoundError(f"No index at '{cfg.index_dir}'. Run: python main.py ingest")
+    embeddings = LocalEmbeddings(cfg.embedding_model)
+    try:
+        return load_faiss_index(cfg.index_dir, embeddings)
+    except IndexCompatibilityError as exc:
+        log.warning("%s Archiving it and rebuilding from %s.", exc, cfg.docs_dir)
+        archive_incompatible_index(cfg.index_dir)
+        build_index(cfg)
+        return load_faiss_index(cfg.index_dir, embeddings)

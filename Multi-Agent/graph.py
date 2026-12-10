@@ -6,21 +6,19 @@ START -> rewrite_query -> recall_memory -> retrieve_docs -> grade_docs
             grade_docs --(none, retries exhausted)-----> fallback -----+
                                                         update_memory <-+ -> END
 """
-from pathlib import Path
 from typing import Annotated, TypedDict
 
-from langchain_community.vectorstores import FAISS
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage
-from langchain_core.output_parsers import StrOutputParser
-from langchain_core.prompts import ChatPromptTemplate, MessagesPlaceholder
 from langchain_core.runnables import RunnableConfig
-from langchain_openai import ChatOpenAI, OpenAIEmbeddings
 from langgraph.checkpoint.memory import MemorySaver
 from langgraph.graph import END, START, StateGraph
 from langgraph.graph.message import add_messages
 from pydantic import BaseModel, Field
 
 from config import Settings, settings
+from core.embeddings import LocalEmbeddings, similarity_search_with_relevance_scores
+from core.llm import GeminiClient
+from ingest import load_document_index
 
 NO_ANSWER = "I couldn't find anything relevant to that in the documents or in our earlier conversations."
 
@@ -45,45 +43,6 @@ class Grade(BaseModel):
     relevant: bool = Field(description="True if the passage contains information useful for answering the question")
 
 
-# --------------------------------------------------------------------- prompts
-REWRITE = ChatPromptTemplate.from_messages([
-    ("system", "Rewrite the user's latest question as a standalone search query, resolving references "
-               "using the chat history. Do NOT answer it. If already standalone, return it unchanged."),
-    MessagesPlaceholder("history"),
-    ("human", "{question}"),
-])
-
-GRADE = ChatPromptTemplate.from_messages([
-    ("system", "You grade retrieved passages for a question-answering system. Mark the passage relevant "
-               "only if it contains facts that help answer the question. Be strict about topic match."),
-    ("human", "Question: {question}\n\nPassage:\n{chunk}"),
-])
-
-RETRY = ChatPromptTemplate.from_messages([
-    ("system", "A document search returned no relevant passages. Write ONE new search query for the question "
-               "that differs from the failed ones: use synonyms, alternate terminology, and likely keywords "
-               "from the underlying policy or document. Output only the query."),
-    ("human", "Question: {question}\nFailed queries: {tried}"),
-])
-
-ANSWER = ChatPromptTemplate.from_messages([
-    ("system",
-     "Answer the question using the DOCUMENT CONTEXT as the source of facts, citing passages like [1], [2].\n"
-     "MEMORY holds notes from earlier conversations with this user; use it only to personalise or resolve "
-     "references, never as a source for document facts.\n"
-     "If neither contains the answer, say you could not find it. Do not guess. Be concise.\n\n"
-     "DOCUMENT CONTEXT:\n{doc_context}\n\nMEMORY:\n{memory_context}"),
-    MessagesPlaceholder("history"),
-    ("human", "{question}"),
-])
-
-SUMMARIZE = ChatPromptTemplate.from_messages([
-    ("system", "Condense this exchange into ONE self-contained sentence a future assistant could use as a "
-               "memory (what the user asked/needs and the key fact answered). No pronouns like 'it' or 'that'."),
-    ("human", "User: {question}\nAssistant: {answer}"),
-])
-
-
 def _fmt_docs(chunks: list[dict]) -> str:
     if not chunks:
         return "(no relevant document passages were found)"
@@ -94,31 +53,42 @@ def _fmt_docs(chunks: list[dict]) -> str:
     return "\n\n".join(out)
 
 
+def _fmt_history(history: list[BaseMessage]) -> str:
+    return "\n".join(f"{message.type}: {message.content}" for message in history)
+
+
 # ----------------------------------------------------------------------- graph
 class RAGGraph:
     def __init__(self, cfg: Settings = settings):
-        cfg.validate()
-        if not Path(cfg.index_dir).exists():
-            raise FileNotFoundError(f"No index at '{cfg.index_dir}'. Run: python main.py ingest")
+        cfg.validate_embeddings()
         self.cfg = cfg
-        emb = OpenAIEmbeddings(model=cfg.embedding_model, api_key=cfg.openai_api_key)
-        self.docs = FAISS.load_local(cfg.index_dir, emb, allow_dangerous_deserialization=True)
+        self.docs = load_document_index(cfg)
+        emb = LocalEmbeddings(cfg.embedding_model)
         self.memory = _memory(emb, cfg)
 
-        llm = ChatOpenAI(model=cfg.chat_model, api_key=cfg.openai_api_key, temperature=0)
-        parse = StrOutputParser()
-        self.rewrite_chain = REWRITE | llm | parse
-        self.grader = GRADE | llm.with_structured_output(Grade)
-        self.retry_chain = RETRY | llm | parse
-        self.answer_chain = ANSWER | llm | parse
-        self.summarize_chain = SUMMARIZE | llm | parse
+        self._llm: GeminiClient | None = None
         self.graph = self._build()
+
+    @property
+    def llm(self) -> GeminiClient:
+        if self._llm is None:
+            self._llm = GeminiClient(self.cfg)
+        return self._llm
 
     # ---- nodes: each returns only the state keys it changes -------------
     def rewrite_query(self, state: GraphState) -> dict:
         history = state.get("messages", [])[-2 * self.cfg.max_history_turns:]
         q = state["question"]
-        standalone = self.rewrite_chain.invoke({"history": history, "question": q}) if history else q
+        standalone = q
+        if history:
+            standalone = self.llm.generate_text(
+                f"Chat history:\n{_fmt_history(history)}\n\nLatest question:\n{q}",
+                system_instruction=(
+                    "Rewrite the latest question as a standalone search query, resolving "
+                    "references using chat history. Do not answer it. Return only the query."
+                ),
+                temperature=0,
+            )
         return {"search_query": standalone, "tried_queries": [standalone], "retries": 0,
                 "trace": [f"rewrite_query  -> '{standalone}'"]}
 
@@ -128,7 +98,7 @@ class RAGGraph:
 
     def retrieve_docs(self, state: GraphState) -> dict:
         q = state["search_query"]
-        hits = self.docs.similarity_search_with_relevance_scores(q, k=self.cfg.top_k)
+        hits = similarity_search_with_relevance_scores(self.docs, q, k=self.cfg.top_k)
         cands = [{"content": d.page_content, "source": d.metadata.get("source", "unknown"),
                   "page": d.metadata["page"] + 1 if isinstance(d.metadata.get("page"), int) else None,
                   "score": round(float(s), 3)}
@@ -141,7 +111,18 @@ class RAGGraph:
     def grade_docs(self, state: GraphState) -> dict:
         cands, standalone = state["candidates"], state["tried_queries"][0]
         if cands:
-            grades = self.grader.batch([{"question": standalone, "chunk": c["content"]} for c in cands])
+            grades = [
+                self.llm.generate_structured(
+                    f"Question: {standalone}\n\nPassage:\n{c['content']}",
+                    Grade,
+                    system_instruction=(
+                        "Judge whether this passage contains facts useful for answering the "
+                        "question. Be strict about topic match."
+                    ),
+                    temperature=0,
+                )
+                for c in cands
+            ]
             kept = [c for c, g in zip(cands, grades) if g.relevant]
         else:
             kept = []
@@ -152,7 +133,15 @@ class RAGGraph:
 
     def transform_query(self, state: GraphState) -> dict:
         tried = state["tried_queries"]
-        new_q = self.retry_chain.invoke({"question": tried[0], "tried": "; ".join(tried)}).strip().strip('"')
+        new_q = self.llm.generate_text(
+            f"Question: {tried[0]}\nFailed queries: {'; '.join(tried)}",
+            system_instruction=(
+                "A document search returned no relevant passages. Write one new search query "
+                "using synonyms and alternate terminology. Avoid failed queries. Output only "
+                "the query."
+            ),
+            temperature=0,
+        ).strip().strip('"')
         return {"search_query": new_q, "tried_queries": tried + [new_q], "retries": state["retries"] + 1,
                 "trace": state["trace"] + [f"transform_query -> retry {state['retries'] + 1}/{self.cfg.max_retries}: '{new_q}'"]}
 
@@ -162,13 +151,42 @@ class RAGGraph:
                 "trace": state["trace"] + [f"generate       -> answered from {len(state['relevant'])} document chunk(s)"]}
 
     def fallback(self, state: GraphState) -> dict:
-        """Retries exhausted with no relevant docs: answer from memory if any, else say so."""
-        if state.get("memories"):
-            answer, note = self._answer(state, []), "answered from long-term memory only"
-        else:
-            answer, note = NO_ANSWER, "no docs, no memory -> admitted not found"
-        return {"answer": answer, "grounded": False, "relevant": [],
-                "trace": state["trace"] + [f"fallback       -> {note}"]}
+        """Answer general questions with Gemini when RAG finds no relevant documents.
+
+        Retrieved documents remain the only source for company-specific facts.
+        Long-term memory may help resolve conversational references, but must
+        not be treated as verified policy or factual evidence.
+        """
+        history = state.get("messages", [])[-2 * self.cfg.max_history_turns:]
+        memories = state.get("memories") or []
+
+        answer = self.llm.generate_text(
+            f"Recent conversation:\\n{_fmt_history(history) or '(none)'}\\n\\n"
+            f"Relevant saved memories (for continuity only):\\n"
+            f"{chr(10).join(f'- {m}' for m in memories) or '(none)'}\\n\\n"
+            f"User question:\\n{state['question']}\\n\\n"
+            "No relevant document passages were found in the knowledge base.",
+            system_instruction=(
+                "You are a helpful general-purpose assistant. Answer general "
+                "educational, programming, and everyday knowledge questions using "
+                "your general knowledge. Do not claim that your answer came from "
+                "the documents. Use saved memories only to understand references "
+                "and conversation context, not as proof of company policies or "
+                "other factual claims. If the question asks for private, company-specific, "
+                "or document-specific information that is not present in the supplied "
+                "memory, clearly say that you cannot verify it. Be accurate and concise."
+            ),
+            temperature=0,
+            max_output_tokens=4096,
+        )
+
+        note = "answered using Gemini general knowledge (no relevant RAG documents)"
+        return {
+            "answer": answer,
+            "grounded": False,
+            "relevant": [],
+            "trace": state["trace"] + [f"fallback       -> {note}"],
+        }
 
     def update_memory(self, state: GraphState, config: RunnableConfig) -> dict:
         """Memory WRITE POLICY: store a one-sentence summary only for grounded, non-trivial, non-duplicate turns."""
@@ -178,7 +196,15 @@ class RAGGraph:
         elif len(q.strip()) < 15:
             decision = "discarded (trivial turn)"
         else:
-            summary = self.summarize_chain.invoke({"question": q, "answer": a})
+            summary = self.llm.generate_text(
+                f"User: {q}\nAssistant: {a}",
+                system_instruction=(
+                    "Condense this exchange into one self-contained sentence a future assistant "
+                    "could use as a memory. Include what the user asked and the key fact answered. "
+                    "Avoid pronouns such as 'it' or 'that'."
+                ),
+                temperature=0,
+            )
             thread_id = config.get("configurable", {}).get("thread_id", "default")
             stored = self.memory.remember(summary, state.get("user_id", "default"), thread_id)
             decision = f"stored: {summary}" if stored else "skipped (near-duplicate memory)"
@@ -189,10 +215,20 @@ class RAGGraph:
     def _answer(self, state: GraphState, chunks: list[dict]) -> str:
         mems = state.get("memories") or []
         history = state.get("messages", [])[-2 * self.cfg.max_history_turns:]
-        return self.answer_chain.invoke({
-            "doc_context": _fmt_docs(chunks),
-            "memory_context": "\n".join(f"- {m}" for m in mems) or "(none)",
-            "history": history, "question": state["question"]})
+        return self.llm.generate_text(
+            f"Chat history:\n{_fmt_history(history) or '(none)'}\n\n"
+            f"Question:\n{state['question']}\n\n"
+            f"Document context:\n{_fmt_docs(chunks)}\n\n"
+            f"Memory:\n{chr(10).join(f'- {m}' for m in mems) or '(none)'}",
+            system_instruction=(
+                "Answer using DOCUMENT CONTEXT as the source of facts and cite passages like "
+                "[1], [2]. MEMORY is only for personalization or resolving references, never "
+                "document facts. If the context does not answer the question, say you could not "
+                "find it. Do not guess. Be concise."
+            ),
+            temperature=0,
+            max_output_tokens=4096,
+        )
 
     def route_after_grading(self, state: GraphState) -> str:
         if state["relevant"]:
@@ -223,6 +259,7 @@ class RAGGraph:
     def run(self, question: str, user_id: str = "default", thread_id: str = "default", on_step=None) -> dict:
         if not question.strip():
             raise ValueError("Question must not be empty.")
+        self.cfg.validate_llm()
         config = {"configurable": {"thread_id": thread_id}}
         for update in self.graph.stream({"question": question.strip(), "user_id": user_id},
                                         config, stream_mode="updates"):

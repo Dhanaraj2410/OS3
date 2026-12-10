@@ -6,12 +6,29 @@ from dotenv import load_dotenv
 
 load_dotenv()
 
+DEFAULT_CHAT_MODEL = "gemini-2.5-flash"
+DEFAULT_EMBEDDING_MODEL = "sentence-transformers/all-MiniLM-L6-v2"
+
+
+def _configured_chat_model() -> str:
+    model = os.getenv("CHAT_MODEL", DEFAULT_CHAT_MODEL).strip()
+    return model if model.lower().startswith("gemini-") else DEFAULT_CHAT_MODEL
+
+
+def _configured_embedding_model() -> str:
+    model = os.getenv("EMBEDDING_MODEL", DEFAULT_EMBEDDING_MODEL).strip()
+    return DEFAULT_EMBEDDING_MODEL if model.lower().startswith("text-embedding-") else model
+
 
 @dataclass(frozen=True)
 class Settings:
-    openai_api_key: str = os.getenv("OPENAI_API_KEY", "")
-    chat_model: str = os.getenv("CHAT_MODEL", "gpt-4o-mini")
-    embedding_model: str = os.getenv("EMBEDDING_MODEL", "text-embedding-3-small")
+    llm_provider: str = os.getenv("LLM_PROVIDER", "gemini")
+    gemini_api_key: str = os.getenv("GEMINI_API_KEY", "")
+    chat_model: str = _configured_chat_model()
+    gemini_max_retries: int = int(os.getenv("GEMINI_MAX_RETRIES", "5"))
+    gemini_timeout_seconds: float = float(os.getenv("GEMINI_TIMEOUT_SECONDS", "30"))
+    embedding_provider: str = os.getenv("EMBEDDING_PROVIDER", "local")
+    embedding_model: str = _configured_embedding_model()
     # The bundled policy files live beside the application. Override with
     # DOCS_DIR when using a separate document collection.
     docs_dir: str = os.getenv("DOCS_DIR", ".")
@@ -28,9 +45,21 @@ class Settings:
     memory_threshold: float = float(os.getenv("MEMORY_THRESHOLD", "0.30"))
     memory_dup_threshold: float = float(os.getenv("MEMORY_DUPLICATE_THRESHOLD", "0.95"))
 
+    def validate_llm(self) -> None:
+        if self.llm_provider.lower() != "gemini":
+            raise RuntimeError(f"Unsupported LLM_PROVIDER '{self.llm_provider}'; use 'gemini'.")
+        if not self.gemini_api_key:
+            raise RuntimeError("GEMINI_API_KEY is not set. Add it to .env; see .env.example.")
+
+    def validate_embeddings(self) -> None:
+        if self.embedding_provider.lower() != "local":
+            raise RuntimeError(
+                f"Unsupported EMBEDDING_PROVIDER '{self.embedding_provider}'; use 'local'."
+            )
+
     def validate(self) -> None:
-        if not self.openai_api_key:
-            raise RuntimeError("OPENAI_API_KEY is not set. Copy .env.example to .env and fill it in.")
+        self.validate_llm()
+        self.validate_embeddings()
 
 
 settings = Settings()

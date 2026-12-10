@@ -9,9 +9,9 @@ load_dotenv()
 
 @dataclass(frozen=True)
 class Settings:
-    openai_api_key: str = os.getenv("OPENAI_API_KEY", "")
-    chat_model: str = os.getenv("CHAT_MODEL", "gpt-4o-mini")
-    embedding_model: str = os.getenv("EMBEDDING_MODEL", "text-embedding-3-small")
+    gemini_api_key: str = os.getenv("GEMINI_API_KEY", "")
+    chat_model: str = os.getenv("GEMINI_MODEL", "gemini-2.5-flash")
+    embedding_model: str = os.getenv("GEMINI_EMBEDDING_MODEL", "gemini-embedding-001")
     docs_dir: str = os.getenv("DOCS_DIR", "sample_docs")
     index_dir: str = os.getenv("INDEX_DIR", "faiss_index")
     chunk_size: int = int(os.getenv("CHUNK_SIZE", "1000"))
@@ -21,8 +21,10 @@ class Settings:
     max_history_turns: int = int(os.getenv("MAX_HISTORY_TURNS", "5"))
 
     def validate(self) -> None:
-        if not self.openai_api_key:
-            raise RuntimeError("OPENAI_API_KEY is not set. Copy .env.example to .env and fill it in.")
+        if not self.gemini_api_key:
+            raise RuntimeError(
+                "GEMINI_API_KEY is not set. Copy .env.example to .env and add your Gemini API key."
+            )
 
 
 settings = Settings()

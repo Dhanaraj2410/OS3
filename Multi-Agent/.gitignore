@@ -1,0 +1,7 @@
+.env
+.venv/
+__pycache__/
+*.py[cod]
+faiss_index/
+memory_index/
+*.incompatible-*/

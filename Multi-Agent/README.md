@@ -1,19 +1,31 @@
-# L3-06 RAG Pipeline with Vector Memory and LangGraph
+# Gemini Multi-Agent RAG
 
-LangGraph workflow that combines **document retrieval** (FAISS) with **long-term conversational vector memory**
-(second FAISS index), with **LLM relevance grading** and a **self-correcting re-retrieval loop**.
-Ingestion (`ingest.py`) is reused from the L2-01 chatbot.
+A Python application combining a LangGraph retrieval workflow, FAISS document and
+long-term-memory indexes, and a four-agent Gemini workflow. Gemini handles every
+LLM call through the shared `core/llm.py` integration. Sentence Transformers
+creates embeddings locally; no OpenAI API or embedding calls are used.
 
-## Setup
-```bash
-pip install -r requirements.txt
-cp .env.example .env            # add OPENAI_API_KEY
-python main.py ingest           # index the bundled policy files (or DOCS_DIR)
-python main.py chat -v          # -v prints the node-by-node trace
-python main.py diagram          # Mermaid graph generated from the compiled graph
-```
+## Architecture
 
-## Graph architecture
+### Multi-agent workflow
+
+`python main.py workflow "Research Artificial Intelligence and create a beginner-friendly learning roadmap."`
+
+The coordinator delegates work to four distinct agents:
+
+1. **Planner Agent** turns the request into ordered subtasks and a focused search query.
+2. **Research Agent** retrieves and reranks evidence from the local FAISS document index, then summarizes findings.
+3. **Executor Agent** prepares the requested deliverable from the plan and findings.
+4. **Reviewer Agent** checks the draft and can request one correction pass.
+
+The CLI displays each delegation and its execution trace. Research can use general
+background knowledge when the indexed documents do not contain relevant material;
+it identifies that distinction in its findings.
+
+### RAG and memory workflow
+
+`main.py ask` and `main.py chat` retain the LangGraph workflow:
+
 ```mermaid
 flowchart TD
     S([START]) --> A[rewrite_query]
@@ -23,64 +35,115 @@ flowchart TD
     D -->|relevant chunks| G[generate]
     D -->|none, retries left| T[transform_query]
     T --> C
-    D -->|none, retries exhausted| F[fallback]
+    D -->|retries exhausted| F[fallback]
     G --> M[update_memory]
     F --> M
     M --> E([END])
 ```
 
-## State schema (`GraphState`)
-| Key | Purpose |
-|---|---|
-| `question`, `user_id` | Input; `user_id` scopes long-term memory |
-| `messages` | Short-term chat history (`add_messages` reducer), checkpointed per `thread_id` |
-| `search_query`, `tried_queries`, `retries` | Retrieval/correction loop control |
-| `memories` | Long-term memories recalled for this turn |
-| `candidates`, `relevant` | Chunks before / after grading |
-| `answer`, `grounded` | Output; `grounded` drives the memory write policy |
-| `trace` | Human-readable per-turn execution trace |
+It preserves query rewriting, relevance grading, similarity-based reranking,
+bounded retrieval retries, short-term conversation history, and per-user
+long-term vector memory. Only document-grounded, non-trivial responses are saved
+to long-term memory.
 
-## Retrieval and self-correction strategy
-1. **Query rewrite** turns follow-ups into standalone queries using short-term history.
-2. **Retrieve** top-k (6) chunks by vector similarity; a low `MIN_SCORE` pre-filter drops obvious noise.
-3. **Grade**: an LLM (structured output `Grade{relevant: bool}`) judges each chunk against the question. Similarity score alone is
-   unreliable (related-sounding text can score high), so the LLM is the relevance gate.
-4. **Re-rank**: approved chunks are ordered by similarity and truncated to `RERANK_KEEP` (3).
-5. **Self-correction**: if *no* chunk passes, `transform_query` asks the LLM for a different query (synonyms, policy
-   terminology, avoiding already-failed queries) and loops back to retrieve.
-   **Termination:** at most `MAX_RETRIES` (2) loops, i.e. 3 retrieval attempts. Then `fallback` answers from memory only,
-   or admits the answer was not found. It never hallucinates from empty context.
+## Windows PowerShell setup
 
-## Memory design
-| | Short-term | Long-term (vector) |
-|---|---|---|
-| Storage | LangGraph checkpointer (`MemorySaver`, keyed by `thread_id`) | FAISS index on disk, metadata `user_id`, `thread_id`, timestamp |
-| Scope | Current session | Across sessions, per user |
-| Used for | Resolving "it/that", conversational flow | Recalling facts from past sessions beyond the context window |
-| Retrieval | Last N turns verbatim | Semantic top-k above `MEMORY_THRESHOLD` |
+From the project directory:
 
-**Write policy** (`update_memory`): store only turns that were *grounded in documents* and non-trivial (>= 15 chars),
-as a **one-sentence LLM summary** (not raw transcript) so recall is dense and cheap. Discard ungrounded/fallback turns
-(avoids memorising "I don't know" or hallucinations) and skip near-duplicates (similarity >= 0.95).
-
-**Trade-offs vs buffer/summary memory:** buffer is exact but bounded by the context window; rolling summary is compact but
-lossy and not selectively retrievable; vector memory scales indefinitely and retrieves only what is relevant, at the cost of
-an embedding call per turn, possible missed recall (threshold tuning), and no guaranteed ordering.
-
-## Example queries (try these, then paste your real `-v` output below)
-1. `How many days of sick leave do I get?` -> straight hit, one retrieval attempt.
-2. `Can I work from home?` -> vague term; first query may miss, loop rewrites to "remote work / telecommuting / VPN" and succeeds.
-3. In a **new** session (`--user` same, new thread): `What did I ask about earlier?` -> answered via long-term memory.
-4. `What is the CEO's favourite colour?` -> all retries fail -> fallback "not found"; nothing written to memory.
-
-Expected trace shape for query 2:
+```powershell
+py -3 -m venv .venv
+.\.venv\Scripts\Activate.ps1
+python -m pip install --upgrade pip
+pip install -r requirements.txt
+if (-not (Test-Path .env)) { Copy-Item .env.example .env }
 ```
-  · rewrite_query  -> 'Can I work from home?'
-  · recall_memory  -> 0 long-term memory hit(s)
-  · retrieve_docs  attempt 1: ... -> N candidate(s), top score ...
-  · grade_docs     -> k/N chunk(s) judged relevant
-  · (if 0) transform_query -> retry 1/2: '<rewritten query>'
-  · generate       -> answered from k document chunk(s)
-  · update_memory  -> stored: <one-sentence summary>
+
+If `.env` already exists, do not overwrite it. Add or update the settings below
+while preserving existing values, and provide a valid Gemini API key:
+
+```dotenv
+LLM_PROVIDER=gemini
+GEMINI_API_KEY=your_gemini_api_key
+CHAT_MODEL=gemini-2.5-flash
+
+EMBEDDING_PROVIDER=local
+EMBEDDING_MODEL=sentence-transformers/all-MiniLM-L6-v2
+
+DOCS_DIR=.
+INDEX_DIR=faiss_index
+MEMORY_DIR=memory_index
+
+CHUNK_SIZE=1000
+CHUNK_OVERLAP=150
+TOP_K=6
+MIN_SCORE=0.10
+RERANK_KEEP=3
+
+MAX_RETRIES=2
+GEMINI_MAX_RETRIES=5
+GEMINI_TIMEOUT_SECONDS=30
+MAX_HISTORY_TURNS=5
+MEMORY_TOP_K=3
+MEMORY_THRESHOLD=0.30
+MEMORY_DUPLICATE_THRESHOLD=0.95
 ```
-(Shape only; actual numbers depend on your run.)
+
+Get an API key from Google AI Studio. `sentence-transformers/all-MiniLM-L6-v2`
+is downloaded on first embedding use and then runs locally. Model download
+requires network access the first time.
+
+## FAISS indexing
+
+Build or rebuild the document index from supported PDF, TXT, and Markdown files
+directly inside `DOCS_DIR`:
+
+```powershell
+python main.py ingest
+```
+
+The existing chunk size and overlap are retained. The app writes the model name and vector dimension alongside each FAISS index.
+If a document index was built with another embedding model or predates the
+metadata, it is archived and rebuilt from `DOCS_DIR` on next use. An
+incompatible memory index is moved to a sibling `*.incompatible-N` directory
+to preserve its files; new memories use the configured local model.
+
+## CLI
+
+```powershell
+python main.py -h
+python main.py ingest
+python main.py chat -v
+python main.py ask "Explain the Multi-Agent System"
+python main.py workflow "Research Artificial Intelligence and create a beginner-friendly learning roadmap."
+python main.py diagram
+```
+
+`chat` supports `--user` and `--thread` to scope memory and history. Add `-v` or
+`--verbose` to `ask` or `chat` to show the RAG node trace. `workflow` always
+prints agent execution logs and retrieved source details.
+
+## Troubleshooting
+
+- **Missing/invalid Gemini key:** set `GEMINI_API_KEY` in `.env`. The existing
+  `.env` is not rewritten automatically. Invalid-key and API errors are shown
+  as failures; check that the key is active and has API access.
+- **Quota or network errors:** Gemini requests use up to five exponential
+  backoff retries with jitter. `GEMINI_TIMEOUT_SECONDS` configures the request
+  timeout; `MAX_RETRIES` continues to control only RAG retrieval retries.
+  Temporary HTTP 429 responses respect `Retry-After` when provided; exhausted
+  daily/API quotas stop immediately and prompt you to check usage limits or
+  billing. Other persistent rate limits or service outages produce a
+  user-friendly temporary unavailability message. Invalid-key and permission
+  errors are not retried.
+- **Empty or invalid structured response:** the shared client reports a clear
+  generation error instead of returning an empty result.
+- **Missing document index:** run `python main.py ingest` before `ask`, `chat`,
+  `workflow`, or `diagram`.
+- **FAISS model/dimension mismatch:** the document index is archived and
+  rebuilt automatically from source files. The memory index is also archived,
+  preserving its data while new memories use the configured model.
+- **Embedding model download/load errors:** confirm network access for the
+  initial download and sufficient local disk space. Embedding and FAISS errors
+  are surfaced to the caller.
+- **No relevant documents:** add relevant PDF, TXT, or Markdown documents to
+  `DOCS_DIR`; the RAG commands avoid guessing when no evidence is found.
